@@ -47,6 +47,9 @@ LOCAL_INITIAL_RETRY_DELAY = 1.0
 LOCAL_MAX_RETRY_DELAY = 8.0
 LOCAL_BACKOFF_MULTIPLIER = 2.0
 
+# Maintenance code 07 (water flow control position) state values
+WATER_FLOW_CONTROL_STATES: dict[int, str] = {0: "mid", 1: "open", 2: "closed"}
+
 ERROR_CODE_DESCRIPTIONS: dict[str, str] = {
     "2": "No burner operation during freeze protection mode",
     "3": "Power interruption during bath fill",
@@ -789,25 +792,26 @@ class RinnaiDeviceDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return float(cycles) if cycles is not None else None
 
     @property
-    def water_flow_control_position(self) -> float | None:
-        """Return the water flow control position as a percentage (0-100).
+    def water_flow_control_position(self) -> str | None:
+        """Return the water flow control valve state.
 
-        Both the cloud API and the local API report this value as a 0-1
-        fraction (e.g. 0.92 for 92% open) rather than an already-scaled
-        percentage, which previously caused this sensor to read ~1
-        regardless of its true position. Confirmed against a live local-mode
-        device (integration diagnostics showing connection mode "hybrid",
-        not using the cloud fallback, with a raw m07_water_flow_control_position
-        of 1) exhibiting the exact same symptom as the cloud API, so both
-        sources are scaled the same way.
+        Rinnai's technical data sheets define maintenance code 07 as a state,
+        not a position: 0 = mid, 1 = open, 2 = closed.
         """
-        position = self._get_value(
+        raw = self._get_value(
             ("data", "getDevice", "info", "m07_water_flow_control_position"),
             "m07_water_flow_control_position",
         )
-        if position is None:
+        if raw is None:
             return None
-        return float(position) * 100
+        try:
+            code = int(float(raw))
+        except (TypeError, ValueError):
+            code = None
+        state = WATER_FLOW_CONTROL_STATES.get(code) if code is not None else None
+        if state is None:
+            LOGGER.debug("Unrecognised water flow control position value: %r", raw)
+        return state
 
     @property
     def heat_exchanger_outlet_temperature(self) -> float | None:
@@ -820,7 +824,12 @@ class RinnaiDeviceDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     @property
     def bypass_servo_position(self) -> float | None:
-        """Return the bypass servo position (percentage)."""
+        """Return the bypass flow control position in degrees of opening.
+
+        Rinnai's technical data sheets define maintenance code 12 as
+        "By-Pass Flow Control Position, degrees of opening". The valve is
+        driven by a stepper motor, so this is the commanded position.
+        """
         position = self._get_value(
             ("data", "getDevice", "info", "m12_bypass_servo_position"),
             "m12_bypass_servo_position",
